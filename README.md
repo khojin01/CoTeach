@@ -88,10 +88,29 @@ With `LLM_CACHE_STRICT_PROMPT_KEY=1` (the code default) a cached response is reu
 
 ## Environment
 
-The provided environment is based on Python 3.10.
+The dependency versions in `requirements.txt` match the local Python 3.13.9
+environment. Create a new environment from the repository root.
 
 ```bash
-pip install -r requirements.txt
+conda create -n coteach python=3.13 pip -y
+conda activate coteach
+```
+
+Choose one PyTorch build for your machine. The local GPU setup uses CUDA 12.8.
+
+```bash
+# NVIDIA GPU with a CUDA 12.8-compatible driver
+python -m pip install torch==2.9.1 --index-url https://download.pytorch.org/whl/cu128
+
+# CPU only (use this command instead of the GPU command)
+python -m pip install torch==2.9.1 --index-url https://download.pytorch.org/whl/cpu
+```
+
+Install the remaining dependencies, including PyTorch Geometric, and check for conflicts.
+
+```bash
+python -m pip install -r requirements.txt
+python -m pip check
 ```
 
 For OpenAI-based LLM teacher calls, set an API key:
