@@ -11,71 +11,61 @@ CoTeach asks a simple question: **who should teach each node?** For nodes where 
 CoTeach has three main components:
 
 1. **GNN Teacher**
-   - Learns structure-aware node representations with **Deep Graph Infomax (DGI)**.
-   - Trains a two-layer MLP classifier on top of the learned embeddings.
-   - Produces a pseudo-label, class probability distribution, and confidence score for each node.
+   - Learns structure-aware node representations with **Deep Graph Infomax (DGI)** (2-layer GCN encoder).
+   - Trains a two-layer MLP classifier on top of the frozen embeddings using the k-shot nodes.
+   - Produces a pseudo-label, class probability distribution, and confidence score (top-1 probability) for each node.
+   - Nodes whose confidence is at least `gamma_g` form `V_GNN`; the remaining train nodes form `V_R`.
 
 2. **LLM Teacher**
-   - Receives node text and candidate label names.
-   - Predicts a class probability distribution in JSON format.
-   - Keeps only predictions whose confidence exceeds the LLM confidence threshold.
+   - Queries only seed nodes of `V_R`: the candidates are clustered with k-means on the SBERT node features and the nodes closest to the cluster centroids are selected first (budget = `query_ratio * |V_R|`).
+   - Receives node text and candidate label names, and predicts a class probability distribution in JSON format.
+   - Keeps only predictions whose confidence exceeds the LLM confidence threshold `gamma_l` (`V_LLM`).
 
 3. **Student GNN**
-   - Supports `GCN`, `GAT`, and `GraphSAGE` backbones.
+   - Supports `GCN`, `GAT`, and `GraphSAGE` backbones on SBERT (`all-mpnet-base-v2`) node features.
    - Learns from both teachers using hard pseudo-label supervision and soft probability distillation.
 
-The default execution follows the paper-style routing:
-
-```text
-GNN high-confidence nodes -> supervised by GNN Teacher
-GNN low-confidence pool   -> queried by LLM Teacher
-Reliable LLM predictions  -> used as fallback supervision
-```
-
 ## Objective
-
-The student is trained with teacher-specific cross-entropy and distribution distillation:
 
 ```text
 L = alpha * (CE_GNN + KD_GNN) + (1 - alpha) * (CE_LLM + KD_LLM)
 ```
 
-In this implementation, teacher confidence is also used as a sample weight, and teacher losses are scaled by the number of supervised nodes from each teacher.
+Implementation details that are not spelled out in the paper:
+
+- `gamma_g` is given as a **quantile** (`--gnn_confidence_quantile`) of the GNN confidences on the train split
+  (for the query pool, on the train split without the k-shot nodes).
+- A node in both `V_GNN` and `V_LLM` is taught by the GNN teacher only.
+- Each per-node loss is weighted by the teacher's confidence (normalized to mean 1), and each teacher term is
+  additionally scaled by its share of supervised nodes, `|V_T| / (|V_GNN| + |V_LLM|)`.
+- The LLM teacher is queried only on train-split nodes; validation/test nodes are never sent to the LLM.
 
 ## Repository Structure
 
 ```text
 src/
-  main_dual_teacher_ssl.py        # Main CLI entrypoint
-  models/self_supervised_teacher.py
-
-  gnn_teacher/
-    dual_teacher_gnn_teacher.py  # GNN teacher wrapper
-  llm_teacher/
-    dual_teacher_llm.py          # LLM querying, parsing, and cache handling
-  gnn_student/
-    dual_teacher_student.py      # Student GNN
-    losses.py                    # CE and distillation losses
+  main_dual_teacher_ssl.py         # CLI entrypoint
   pipeline/
-    dual_teacher_data.py         # Dataset loading and text/structure features
-    dual_teacher_trainer.py      # Dual-teacher training loop
+    dual_teacher_data.py           # dataset loading, SBERT features, split, seed-node selection
+    dual_teacher_trainer.py        # GNN teacher -> seed nodes -> LLM teacher -> student
+  gnn_teacher/
+    dual_teacher_gnn_teacher.py    # DGI encoder + MLP head
+  llm_teacher/
+    dual_teacher_llm.py            # LLM querying, parsing, and response cache
+  gnn_student/
+    dual_teacher_student.py        # student GNN (GCN / GAT / GraphSAGE)
+    losses.py                      # CE and KL distillation losses
+  llm_prompts.py                   # prompt template and label names
+  llm_api_config.py                # OpenAI client and API key lookup
 
-datasets/
-  *.pt                           # Text-attributed graph datasets
-  llm_cache/                     # Cached LLM responses
-
-run_main_quick.sh                # Quick CoTeach run
+run_main_quick.sh                  # quick CoTeach run
 ```
 
-## Supported Datasets
+## Datasets
 
-The main CLI supports:
-
-```text
-cora, citeseer, pubmed, wikics, arxiv
-```
-
-Dataset files are expected under `datasets/`:
+Download the datasets from
+https://drive.google.com/drive/folders/1aWCshxG__Sj8hUBL1zcVeYDh0Gs--CpH?usp=drive_link
+and put them under `datasets/`:
 
 ```text
 datasets/cora.pt
@@ -84,13 +74,21 @@ datasets/pubmed.pt
 datasets/wikics.pt
 ```
 
-Each dataset should contain graph structure, labels, and node text fields used by the loader.
+The following caches are created under `datasets/` at run time:
+
+| Directory | Contents | Override |
+|---|---|---|
+| `text_embed_cache/` | SBERT node features | – |
+| `gnn_teacher_cache/` | GNN-teacher outputs per (dataset, seed, split, teacher hyperparameters) | `DUAL_TEACHER_GNN_CACHE_DIR` |
+| `llm_cache/` | one JSON response per (dataset, LLM, node) | `LLM_CACHE_DIR` |
+
+Cached LLM responses are reused, so a node is sent to the API only once per LLM.
+With `LLM_CACHE_STRICT_PROMPT_KEY=1` (the code default) a cached response is reused only if its prompt is identical;
+`run_main_quick.sh` sets it to `0`.
 
 ## Environment
 
 The provided environment is based on Python 3.10.
-
-install the Python requirements directly:
 
 ```bash
 pip install -r requirements.txt
@@ -109,9 +107,11 @@ The code also checks `OPENAI_KEY` and `config.yaml`.
 From the repository root:
 
 ```bash
-./run_main_quick.sh cora gcn 3 0.1 0.6 0.5 0.5
+# dataset backbone k_shot query_ratio alpha gamma_g(quantile) gamma_l seed
+./run_main_quick.sh cora gcn 3 0.1 0.6 0.5 0.5 43
 ```
 
-## Datasets
-https://drive.google.com/drive/folders/1aWCshxG__Sj8hUBL1zcVeYDh0Gs--CpH?usp=drive_link
-
+Ablations (paper EQ2) use `--teacher_mode gnn_only` or `--teacher_mode llm_only`
+(LLM-only queries seed nodes from the whole train split).
+Pass `--output_dir <dir>` to save the arguments and metrics as `<dir>/metrics.json`.
+See `python src/main_dual_teacher_ssl.py --help` for all options.

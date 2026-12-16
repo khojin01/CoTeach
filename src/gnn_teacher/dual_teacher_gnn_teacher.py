@@ -1,24 +1,58 @@
-"""GNN-teacher module for SSL + k-shot multitask learning."""
+"""GNN teacher: DGI-pretrained GCN encoder + MLP classifier trained on the k-shot nodes."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from typing import Dict
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch_geometric.data import Data
-
-from models.self_supervised_teacher import BGRLTeacher, create_ssl_teacher
+from torch_geometric.nn import GCNConv
 
 
-@dataclass
-class GNNTeacherOutputs:
-    embeddings: torch.Tensor
+class GCNEncoder(nn.Module):
+    """Two-layer GCN encoder (GCN -> BN -> ReLU -> dropout -> GCN)."""
+
+    def __init__(self, input_dim: int, hidden_dim: int, output_dim: int, dropout: float = 0.5):
+        super().__init__()
+        self.dropout = dropout
+        self.convs = nn.ModuleList([GCNConv(input_dim, hidden_dim)])
+        self.bns = nn.ModuleList([nn.BatchNorm1d(hidden_dim)])
+        self.convs.append(GCNConv(hidden_dim, output_dim))
+
+    def forward(self, x, edge_index):
+        x = self.convs[0](x, edge_index)
+        x = F.dropout(F.relu(self.bns[0](x)), p=self.dropout, training=self.training)
+        return self.convs[1](x, edge_index)
 
 
-class MultiTaskGNNTeacher(nn.Module):
-    """SSL teacher that learns graph structure and class boundaries together."""
+class DGI(nn.Module):
+    """Deep Graph Infomax: discriminate node embeddings of the graph vs. a feature-shuffled graph."""
+
+    def __init__(self, input_dim: int, hidden_dim: int, embedding_dim: int, dropout: float = 0.5):
+        super().__init__()
+        self.encoder = GCNEncoder(input_dim, hidden_dim, embedding_dim, dropout)
+        # Bilinear discriminator s(h, c) = (W h) . c
+        self.disc_proj = nn.Linear(embedding_dim, embedding_dim, bias=False)
+
+    def loss(self, x, edge_index) -> torch.Tensor:
+        pos = self.encoder(x, edge_index)
+        summary = torch.sigmoid(pos.mean(dim=0))
+        neg = self.encoder(x[torch.randperm(x.size(0), device=x.device)], edge_index)
+        summary = summary.unsqueeze(0).expand(pos.size(0), -1)
+        pos_scores = (self.disc_proj(pos) * summary).sum(dim=-1)
+        neg_scores = (self.disc_proj(neg) * summary).sum(dim=-1)
+        return F.binary_cross_entropy_with_logits(pos_scores, torch.ones_like(pos_scores)) + \
+            F.binary_cross_entropy_with_logits(neg_scores, torch.zeros_like(neg_scores))
+
+    @torch.no_grad()
+    def embed(self, x, edge_index) -> torch.Tensor:
+        self.eval()
+        return F.normalize(self.encoder(x, edge_index), p=2, dim=-1)
+
+
+class GNNTeacher:
+    """f_theta_g (DGI encoder) followed by g_phi_g (2-layer MLP) trained with CE on the k-shot nodes."""
 
     def __init__(
         self,
@@ -26,106 +60,53 @@ class MultiTaskGNNTeacher(nn.Module):
         hidden_dim: int,
         embedding_dim: int,
         num_classes: int,
-        ssl_method: str = "dgi",
-        backbone: str = "gcn",
-        num_layers: int = 2,
-        dropout: float = 0.5,
-        lambda_ce_kshot: float = 1.0,
-        lr: float = 1e-3,
-        weight_decay: float = 1e-5,
-        device: str = "cpu",
+        lr: float,
+        weight_decay: float,
+        head_hidden_dim: int,
+        head_epochs: int,
+        head_lr: float,
+        device: str,
     ):
-        super().__init__()
         self.device = torch.device(device)
-        self.lambda_ce_kshot = float(lambda_ce_kshot)
-        self.ssl_method = ssl_method
-        self.teacher = create_ssl_teacher(
-            method=ssl_method,
-            input_dim=input_dim,
-            hidden_dim=hidden_dim,
-            embedding_dim=embedding_dim,
-            num_layers=num_layers,
-            dropout=dropout,
-            backbone=backbone,
-        ).to(self.device)
-        self.optimizer = torch.optim.Adam(
-            list(self.teacher.parameters()),
-            lr=lr,
-            weight_decay=weight_decay,
-        )
+        self.num_classes = int(num_classes)
+        self.hidden_dim, self.embedding_dim = int(hidden_dim), int(embedding_dim)
+        self.head_hidden_dim, self.head_epochs, self.head_lr = int(head_hidden_dim), int(head_epochs), float(head_lr)
+        self.dgi = DGI(input_dim, hidden_dim, embedding_dim).to(self.device)
+        self.optimizer = torch.optim.Adam(self.dgi.parameters(), lr=lr, weight_decay=weight_decay)
 
-    def _as_structural_graph(self, data: Data) -> Data:
-        graph = data.clone()
-        if not hasattr(graph, "structural_x"):
-            raise AttributeError("`structural_x` is required for the structure-only GNN teacher.")
-        graph.x = graph.structural_x
-        return graph.to(self.device)
-
-    def _encode_with_grad(self, graph: Data) -> torch.Tensor:
-        if hasattr(self.teacher, "online_encoder"):
-            embeddings = self.teacher.online_encoder(graph.x, graph.edge_index)
-        elif hasattr(self.teacher, "encoder"):
-            embeddings = self.teacher.encoder(graph.x, graph.edge_index)
-        else:
-            raise AttributeError(f"Unsupported SSL teacher for gradient encoding: {type(self.teacher).__name__}")
-        return F.normalize(embeddings, p=2, dim=-1)
-
-    def forward(self, data: Data) -> GNNTeacherOutputs:
-        graph = self._as_structural_graph(data)
-        embeddings = self.teacher.get_embeddings(graph)
-        return GNNTeacherOutputs(
-            embeddings=embeddings,
-        )
-
-    def fit(self, data: Data, epochs: int = 300, verbose: bool = True) -> None:
-        def _run_fit(graph: Data, use_amp: bool) -> None:
-            scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
-            for epoch in range(epochs):
-                self.teacher.train()
-                self.optimizer.zero_grad()
-
-                with torch.amp.autocast("cuda", enabled=use_amp):
-                    ssl_loss = self.teacher.compute_loss(graph)
-                    loss = ssl_loss
-                scaler.scale(loss).backward()
-                scaler.step(self.optimizer)
-                scaler.update()
-
-                if isinstance(self.teacher, BGRLTeacher):
-                    self.teacher.update_target_encoder()
-
-                if verbose and ((epoch + 1) % 50 == 0 or epoch == 0):
-                    print(
-                        f"[GNN Teacher] Epoch {epoch + 1}/{epochs} | "
-                        f"Total={loss.item():.4f} | SSL={ssl_loss.item():.4f}"
-                    )
-
-        graph = self._as_structural_graph(data)
+    def fit_ssl(self, x: torch.Tensor, edge_index: torch.Tensor, epochs: int) -> torch.Tensor:
+        """Train DGI (mixed precision on CUDA) and return the frozen, L2-normalized node embeddings."""
+        x, edge_index = x.to(self.device), edge_index.to(self.device)
         use_amp = self.device.type == "cuda"
-        try:
-            _run_fit(graph=graph, use_amp=use_amp)
-            return
-        except torch.OutOfMemoryError:
-            if self.device.type != "cuda":
-                raise
-            if verbose:
-                print("[GNN Teacher] CUDA OOM detected. Falling back to CPU training for stability.")
-            torch.cuda.empty_cache()
+        scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+        for epoch in range(epochs):
+            self.dgi.train()
+            self.optimizer.zero_grad()
+            with torch.amp.autocast("cuda", enabled=use_amp):
+                loss = self.dgi.loss(x, edge_index)
+            scaler.scale(loss).backward()
+            scaler.step(self.optimizer)
+            scaler.update()
+            if (epoch + 1) % 50 == 0 or epoch == 0:
+                print(f"[GNN Teacher] DGI epoch {epoch + 1}/{epochs} | loss={loss.item():.4f}")
+        return self.dgi.embed(x, edge_index).detach()
 
-        # CPU fallback: keep the run alive even on large graphs/high dimensions.
-        self.device = torch.device("cpu")
-        self.teacher = self.teacher.to(self.device)
-        self.optimizer = torch.optim.Adam(
-            list(self.teacher.parameters()),
-            lr=self.optimizer.param_groups[0]["lr"],
-            weight_decay=self.optimizer.param_groups[0]["weight_decay"],
-        )
-        cpu_graph = data.clone()
-        cpu_graph.x = cpu_graph.structural_x
-        cpu_graph = cpu_graph.to(self.device)
-        _run_fit(graph=cpu_graph, use_amp=False)
-
-    @torch.no_grad()
-    def infer(self, data: Data) -> GNNTeacherOutputs:
-        self.teacher.eval()
-        return self.forward(data)
+    def fit_head(self, embeddings: torch.Tensor, labels: torch.Tensor, k_shot_mask: torch.Tensor) -> Dict[str, torch.Tensor]:
+        """Train the MLP classifier on the k-shot nodes; c^g_i is the top-1 softmax probability."""
+        inputs = embeddings.detach().to(self.device)
+        labels = labels.to(self.device).long()
+        k_shot_mask = k_shot_mask.to(self.device).bool()
+        head = nn.Sequential(
+            nn.Linear(inputs.size(-1), self.head_hidden_dim),
+            nn.ReLU(),
+            nn.Linear(self.head_hidden_dim, self.num_classes),
+        ).to(self.device)
+        optimizer = torch.optim.Adam(head.parameters(), lr=self.head_lr)
+        for _ in range(self.head_epochs):
+            optimizer.zero_grad()
+            F.cross_entropy(head(inputs)[k_shot_mask], labels[k_shot_mask]).backward()
+            optimizer.step()
+        with torch.no_grad():
+            logits = head(inputs)
+            probs = F.softmax(logits, dim=-1)
+        return {"probs": probs, "predictions": logits.argmax(dim=-1), "confidences": probs.max(dim=-1).values}
