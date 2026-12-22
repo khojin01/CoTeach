@@ -123,7 +123,7 @@ The code also checks `OPENAI_KEY` and `config.yaml`.
 
 ## Quick Run
 
-From the repository root:
+Run from the repository root:
 
 ```bash
 # dataset backbone k_shot query_ratio alpha gamma_g(quantile) gamma_l seed
